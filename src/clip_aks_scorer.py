@@ -56,6 +56,7 @@ class ClipAksSelector:
                 batch = pil_frames[i : i + batch_size]
                 inputs = self.processor(images=batch, return_tensors="pt").to(self.device)
                 feats = self.model.get_image_features(**inputs)
+                feats = feats.pooler_output if hasattr(feats, "pooler_output") else feats
                 feats = feats / feats.norm(dim=-1, keepdim=True)
                 all_feats.append(feats.cpu().numpy())
 
@@ -81,6 +82,7 @@ class ClipAksSelector:
                 text=[question], return_tensors="pt", truncation=True, max_length=77
             ).to(self.device)
             text_feat = self.model.get_text_features(**text_inputs)
+            text_feat = text_feat.pooler_output if hasattr(text_feat, "pooler_output") else text_feat
             text_feat = (text_feat / text_feat.norm(dim=-1, keepdim=True)).cpu().numpy()[0]
 
         # Cosine similarity between the question and every 1-FPS frame
