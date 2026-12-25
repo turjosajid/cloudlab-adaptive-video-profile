@@ -21,6 +21,8 @@ DTYPE = torch.bfloat16 if DEVICE == "cuda" else torch.float32
 
 print(f"Loading {MODEL_ID} on {DEVICE} ({DTYPE}) using {ALLOWED_CORES} CPU threads...")
 processor = AutoProcessor.from_pretrained(MODEL_ID)
+if hasattr(processor, "image_processor") and hasattr(processor.image_processor, "do_image_splitting"):
+    processor.image_processor.do_image_splitting = False
 model = AutoModelForImageTextToText.from_pretrained(MODEL_ID, dtype=DTYPE).to(DEVICE)
 model.eval()
 
@@ -88,7 +90,7 @@ async def vlm_infer(
         raw = await f.read()
         img = Image.open(io.BytesIO(raw)).convert("RGB")
         # Keep frame resolution modest on CPU so visual token count stays manageable
-        img.thumbnail((512, 512))
+        img.thumbnail((384, 384))
         pil_images.append(img)
 
     time_span = f"{timestamps[0]} - {timestamps[-1]}" if timestamps else "unknown"
@@ -111,19 +113,23 @@ async def vlm_infer(
     probs = {letter: round(float(p), 4) for letter, p in zip(LETTERS, probs_tensor)}
 
     # --- Pass 2 (Optional): Short timestamped visual evidence for Map-Reduce / Hybrid ---
+    t_p1 = (time.perf_counter() - t_start) * 1000.0
+    print(f"[{socket.gethostname()}] Pass 1 ({len(pil_images)} frames): {t_p1:.0f} ms", flush=True)
+
     evidence_text = ""
     if extract_evidence:
         ev_prompt = (
             f"Question: {question}\n"
-            f"In 1 to 2 short sentences, state ONLY the visual facts or counts you directly see "
-            f"in these frames that relate to the question (include timestamps). "
-            f"If nothing relevant appears, reply: 'No relevant evidence visible.'"
+            f"In 1 short sentence, state ONLY the visual facts or counts you directly see "
+            f"(include timestamps). If nothing relevant appears, reply: 'No relevant evidence visible.'"
         )
         ev_inputs = prepare_inputs(pil_images, timestamps, ev_prompt)
         with torch.no_grad():
-            gen_ids = model.generate(**ev_inputs, do_sample=False, max_new_tokens=50)
+            gen_ids = model.generate(**ev_inputs, do_sample=False, max_new_tokens=20)
         new_tokens = gen_ids[:, ev_inputs["input_ids"].shape[1]:]
         evidence_text = processor.batch_decode(new_tokens, skip_special_tokens=True)[0].strip()
+        t_p2 = (time.perf_counter() - t_start) * 1000.0 - t_p1
+        print(f"[{socket.gethostname()}] Pass 2 (generate): {t_p2:.0f} ms", flush=True)
 
     compute_ms = (time.perf_counter() - t_start) * 1000.0
 
