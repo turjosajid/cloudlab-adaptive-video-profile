@@ -39,6 +39,7 @@ if [ -n "$REPO_URL" ] && [ ! -d "$BASE_DIR/repo" ]; then
     git clone "$REPO_URL" "$BASE_DIR/repo"
     git config --system --add safe.directory "$BASE_DIR/repo"
     chmod -R 777 "$BASE_DIR/repo"
+    git -C "$BASE_DIR/repo" config core.fileMode false
 fi
 
 # 5. Build Python virtualenv with all Video-MME + VLM + FastAPI packages

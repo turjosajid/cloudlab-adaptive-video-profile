@@ -14,7 +14,7 @@ from transformers import AutoModelForImageTextToText, AutoProcessor
 ALLOWED_CORES = len(os.sched_getaffinity(0))
 torch.set_num_threads(ALLOWED_CORES)
 
-# 2. Choose model via environment variable (easy to swap without editing code!)
+# 2. Choose model via environment variable
 MODEL_ID = os.environ.get("VLM_MODEL_ID", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPE = torch.bfloat16 if DEVICE == "cuda" else torch.float32
@@ -23,10 +23,10 @@ print(f"Loading {MODEL_ID} on {DEVICE} ({DTYPE}) using {ALLOWED_CORES} CPU threa
 processor = AutoProcessor.from_pretrained(MODEL_ID)
 if hasattr(processor, "image_processor") and hasattr(processor.image_processor, "do_image_splitting"):
     processor.image_processor.do_image_splitting = False
+
 model = AutoModelForImageTextToText.from_pretrained(MODEL_ID, dtype=DTYPE).to(DEVICE)
 model.eval()
 
-# Pre-compute the exact vocabulary token IDs for options A, B, C, D, E
 LETTERS = ["A", "B", "C", "D", "E"]
 LETTER_TOKEN_IDS = [
     processor.tokenizer.encode(letter, add_special_tokens=False)[-1]
@@ -37,7 +37,6 @@ app = FastAPI()
 
 
 def prepare_inputs(pil_images: List[Image.Image], timestamps: List[str], prompt_text: str):
-    """Packs multiple video frames, their timestamps, and a prompt into model tensors."""
     content = [{"type": "text", "text": "You are inspecting selected frames from one segment of a longer video.\n"}]
     for img, ts in zip(pil_images, timestamps):
         content.append({"type": "text", "text": f"Frame at {ts}:"})
@@ -53,7 +52,6 @@ def prepare_inputs(pil_images: List[Image.Image], timestamps: List[str], prompt_
         return_tensors="pt",
     )
 
-    # Move tensors to CPU/GPU; cast only floating-point tensors (like pixel_values) to DTYPE
     moved = {}
     for k, v in inputs.items():
         if torch.is_floating_point(v):
@@ -81,43 +79,48 @@ async def vlm_infer(
     timestamps: List[str] = Form(...),
     question: str = Form(...),
     options_text: str = Form(...),
-    extract_evidence: bool = Form(True),
+    extract_evidence: bool = Form(False),
+    skip_mcq: bool = Form(False),
 ):
-    """Runs the frozen VLM on a slice of frames and returns A-E probabilities + timestamped evidence."""
-    # Read all incoming image bytes first so network upload time stays separate from compute time
+    """Runs frozen VLM on a slice of frames. Supports single-pass MCQ, lazy evidence, or both."""
+    # 1. Finish receiving all network bytes BEFORE starting the compute timer
+    raw_frames = [await f.read() for f in frames]
+
+    # 2. Start compute timer before CPU JPEG decoding and resizing
+    t_start = time.perf_counter()
+
     pil_images = []
-    for f in frames:
-        raw = await f.read()
+    for raw in raw_frames:
         img = Image.open(io.BytesIO(raw)).convert("RGB")
-        # Keep frame resolution modest on CPU so visual token count stays manageable
         img.thumbnail((384, 384))
         pil_images.append(img)
 
     time_span = f"{timestamps[0]} - {timestamps[-1]}" if timestamps else "unknown"
 
-    t_start = time.perf_counter()
+    # --- Pass 1: Single forward pass for A-E probabilities ---
+    probs = {}
+    t_p1 = 0.0
+    if not skip_mcq:
+        mcq_prompt = (
+            f"Question: {question}\n"
+            f"Options:\n{options_text}\n"
+            f"E. Not enough visual evidence in these frames to answer.\n\n"
+            f"Answer with ONLY a single letter (A, B, C, D, or E)."
+        )
+        mcq_inputs = prepare_inputs(pil_images, timestamps, mcq_prompt)
+        with torch.no_grad():
+            outputs = model(**mcq_inputs)
+            last_token_logits = outputs.logits[0, -1, LETTER_TOKEN_IDS].float()
+            probs_tensor = torch.softmax(last_token_logits, dim=-1)
 
-    # --- Pass 1: Single forward pass to extract A/B/C/D/E probabilities ---
-    mcq_prompt = (
-        f"Question: {question}\n"
-        f"Options:\n{options_text}\n"
-        f"E. Not enough visual evidence in these frames to answer.\n\n"
-        f"Answer with ONLY a single letter (A, B, C, D, or E)."
-    )
-    mcq_inputs = prepare_inputs(pil_images, timestamps, mcq_prompt)
-    with torch.no_grad():
-        outputs = model(**mcq_inputs)
-        last_token_logits = outputs.logits[0, -1, LETTER_TOKEN_IDS].float()
-        probs_tensor = torch.softmax(last_token_logits, dim=-1)
+        probs = {letter: round(float(p), 4) for letter, p in zip(LETTERS, probs_tensor)}
+        t_p1 = (time.perf_counter() - t_start) * 1000.0
+        print(f"[{socket.gethostname()}] Pass 1 ({len(pil_images)} frames): {t_p1:.0f} ms", flush=True)
 
-    probs = {letter: round(float(p), 4) for letter, p in zip(LETTERS, probs_tensor)}
-
-    # --- Pass 2 (Optional): Short timestamped visual evidence for Map-Reduce / Hybrid ---
-    t_p1 = (time.perf_counter() - t_start) * 1000.0
-    print(f"[{socket.gethostname()}] Pass 1 ({len(pil_images)} frames): {t_p1:.0f} ms", flush=True)
-
+    # --- Pass 2 (Optional): Short timestamped visual evidence for Lazy Hybrid ---
     evidence_text = ""
     if extract_evidence:
+        t_ev_start = time.perf_counter()
         ev_prompt = (
             f"Question: {question}\n"
             f"In 1 short sentence, state ONLY the visual facts or counts you directly see "
@@ -128,8 +131,8 @@ async def vlm_infer(
             gen_ids = model.generate(**ev_inputs, do_sample=False, max_new_tokens=20)
         new_tokens = gen_ids[:, ev_inputs["input_ids"].shape[1]:]
         evidence_text = processor.batch_decode(new_tokens, skip_special_tokens=True)[0].strip()
-        t_p2 = (time.perf_counter() - t_start) * 1000.0 - t_p1
-        print(f"[{socket.gethostname()}] Pass 2 (generate): {t_p2:.0f} ms", flush=True)
+        t_p2 = (time.perf_counter() - t_ev_start) * 1000.0
+        print(f"[{socket.gethostname()}] Pass 2 ({len(pil_images)} frames): {t_p2:.0f} ms", flush=True)
 
     compute_ms = (time.perf_counter() - t_start) * 1000.0
 
