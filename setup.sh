@@ -36,9 +36,9 @@ pip install --upgrade pip wheel setuptools
 
 # Install PyTorch 2.5.1 (cu124 retains Pascal P100 sm_60 AND Ampere A30 sm_80 kernels)
 if [ "$HAS_GPU" -eq 1 ]; then
-    pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+    pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 else
-    pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+    pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
 fi
 
 pip install \
