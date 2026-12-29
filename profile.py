@@ -22,17 +22,17 @@ for name, hw_type, ip in node_specs:
     node.hardware_type = hw_type
     node.disk_image = DISK_IMAGE
 
-    iface = node.addInterface(f"if-{name}")
+    iface = node.addInterface("if-{}".format(name))
     iface.addAddress(pg.IPv4Address(ip, "255.255.255.0"))
     lan.addInterface(iface)
 
-    bs = node.Blockstore(f"bs-{name}", "/mydata")
+    bs = node.Blockstore("bs-{}".format(name), "/mydata")
     bs.size = "100GB"
 
     node.addService(
         pg.Execute(
             shell="bash",
-            command=f"REPO_URL='{REPO_URL}' bash /local/repository/setup.sh > /tmp/setup.log 2>&1",
+            command="REPO_URL='{}' bash /local/repository/setup.sh > /tmp/setup.log 2>&1".format(REPO_URL),
         )
     )
 
