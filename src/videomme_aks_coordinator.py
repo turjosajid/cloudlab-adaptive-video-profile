@@ -16,8 +16,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from clip_aks_scorer import ClipAksSelector
 
-WORKER_1_URL = "http://10.10.1.2:8000"
-WORKER_2_URL = "http://10.10.1.3:8000"
+WORKER_1_URL = "http://10.10.1.2:8000"  # NVIDIA A30
+WORKER_2_URL = "http://10.10.1.3:8000"  # Tesla P100
 
 VIDEO_ROOT = "/mydata/videomme/videos"
 DEFAULT_CSV = "/mydata/results_gpu_videomme.csv"
@@ -40,17 +40,24 @@ def uniform_timestamps(video_path: str, num_frames: int) -> list:
     return np.linspace(0.5, max(0.5, dur - 0.5), num_frames).tolist()
 
 
-def extract_jpegs(video_path: str, timestamps: list, quality: int = 90):
+def decode_frames_bgr(video_path: str, timestamps: list) -> list:
     cap = cv2.VideoCapture(video_path)
-    jpegs = []
+    frames = []
     for ts in timestamps:
         cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
         ok, frame = cap.read()
         if not ok or frame is None:
             frame = np.zeros((384, 384, 3), dtype=np.uint8)
+        frames.append(frame)
+    cap.release()
+    return frames
+
+
+def encode_jpegs(frames_bgr: list, quality: int = 90) -> list:
+    jpegs = []
+    for frame in frames_bgr:
         ok_enc, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         jpegs.append(buf.tobytes() if ok_enc else b"")
-    cap.release()
     return jpegs
 
 
@@ -90,6 +97,7 @@ def send_vlm_batch(
 
 
 def profile_vlm_worker(name: str, worker_url: str):
+    """2-point affine profiler: probes k=2 and k=8 frames to fit T_comp(k) = alpha + beta * k."""
     rtts = []
     meta = {}
     for _ in range(3):
@@ -100,28 +108,39 @@ def profile_vlm_worker(name: str, worker_url: str):
         meta = r.json()
     rtt_ms = float(np.median(rtts))
 
-    # 4 calibration frames (720p-like payload) for accurate GPU per-frame & bandwidth measurement
     rng = np.random.default_rng(42)
-    dummy_jpegs = []
-    for _ in range(4):
-        arr = rng.integers(0, 255, size=(480, 640, 3), dtype=np.uint8)
-        _, buf = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        dummy_jpegs.append(buf.tobytes())
 
-    total_bytes = sum(len(b) for b in dummy_jpegs)
-    res = send_vlm_batch(
-        worker_url,
-        dummy_jpegs,
-        [0.0, 5.0, 10.0, 15.0],
-        "Calibration probe.",
-        "A. One\nB. Two\nC. Three\nD. Four",
-        extract_evidence=False,
-        skip_mcq=False,
+    def make_dummy(k):
+        jpegs = []
+        for _ in range(k):
+            arr = rng.integers(0, 255, size=(480, 640, 3), dtype=np.uint8)
+            _, buf = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            jpegs.append(buf.tobytes())
+        return jpegs
+
+    jpegs2 = make_dummy(2)
+    res2 = send_vlm_batch(
+        worker_url, jpegs2, [0.0, 5.0],
+        "Calibration probe.", "A. One\nB. Two\nC. Three\nD. Four",
+        extract_evidence=False, skip_mcq=False,
     )
-    transfer_ms = max(1.0, res["transfer_ms"] - rtt_ms)
-    bw_kb_per_ms = (total_bytes / 1024.0) / transfer_ms
-    bw_mbps = (total_bytes * 8.0) / (transfer_ms / 1000.0) / 1e6
-    ms_per_frame = res["worker_compute_ms"] / 4.0
+    jpegs8 = make_dummy(8)
+    res8 = send_vlm_batch(
+        worker_url, jpegs8, [float(i * 5) for i in range(8)],
+        "Calibration probe.", "A. One\nB. Two\nC. Three\nD. Four",
+        extract_evidence=False, skip_mcq=False,
+    )
+
+    c2 = float(res2["worker_compute_ms"])
+    c8 = float(res8["worker_compute_ms"])
+    beta_ms = max(1.0, (c8 - c2) / 6.0)
+    alpha_ms = max(0.0, c2 - 2.0 * beta_ms)
+    linear_ms_per_frame = (c2 + c8) / 10.0
+
+    bytes8 = sum(len(b) for b in jpegs8)
+    transfer8_ms = max(1.0, float(res8["transfer_ms"]) - rtt_ms)
+    bw_kb_per_ms = (bytes8 / 1024.0) / transfer8_ms
+    bw_mbps = (bytes8 * 8.0) / (transfer8_ms / 1000.0) / 1e6
 
     profile = {
         "worker": name,
@@ -131,49 +150,58 @@ def profile_vlm_worker(name: str, worker_url: str):
         "rtt_ms": round(rtt_ms, 2),
         "bw_kb_per_ms": bw_kb_per_ms,
         "bw_mbps": round(bw_mbps, 2),
-        "ms_per_frame": round(ms_per_frame, 2),
+        "alpha_ms": round(alpha_ms, 2),
+        "beta_ms": round(beta_ms, 2),
+        "linear_ms_per_frame": round(linear_ms_per_frame, 2),
     }
-    print(f"{name} profile: {profile}", flush=True)
+    print(f"{name} affine profile: {profile}", flush=True)
     return profile
 
 
-def predict_ms(p: dict, k: int, kb_per_frame: float, ignore_net: bool = False) -> float:
+def predict_ms_exact(p: dict, k: int, total_kb: float, ignore_net: bool = False, linear: bool = False) -> float:
     if k <= 0:
         return 0.0
-    net_ms = 0.0 if ignore_net else (p["rtt_ms"] + (k * kb_per_frame) / max(p["bw_kb_per_ms"], 1e-4))
-    comp_ms = k * p["ms_per_frame"]
+    net_ms = 0.0 if ignore_net else (p["rtt_ms"] + total_kb / max(p["bw_kb_per_ms"], 1e-4))
+    comp_ms = (k * p["linear_ms_per_frame"]) if linear else (p["alpha_ms"] + k * p["beta_ms"])
     return net_ms + comp_ms
 
 
-def choose_split(
+def choose_split_exact(
     p1: dict,
     p2: dict,
     timestamps: list,
-    kb1: float,
-    kb2: float,
+    kb_list1: list,
+    kb_list2: list,
     ignore_net: bool = False,
     gap_nudge: bool = True,
+    linear: bool = False,
+    allow_single: bool = True,
     max_penalty: float = 0.10,
 ) -> int:
     n = len(timestamps)
+    k_range = range(0, n + 1) if (allow_single or n <= 1) else range(1, n)
+
+    pref1 = [0.0]
+    for kb in kb_list1:
+        pref1.append(pref1[-1] + kb)
+    pref2 = [0.0]
+    for kb in kb_list2:
+        pref2.append(pref2[-1] + kb)
+
+    def est_times(k1):
+        t1 = predict_ms_exact(p1, k1, pref1[k1], ignore_net=ignore_net, linear=linear)
+        t2 = predict_ms_exact(p2, n - k1, pref2[n] - pref2[k1], ignore_net=ignore_net, linear=linear)
+        return t1, t2
 
     def est_e2e(k1):
-        return max(
-            predict_ms(p1, k1, kb1, ignore_net=ignore_net),
-            predict_ms(p2, n - k1, kb2, ignore_net=ignore_net),
-        )
+        return max(est_times(k1))
 
     best_k1 = min(
-        range(1, n),
-        key=lambda k1: (
-            est_e2e(k1),
-            abs(
-                predict_ms(p1, k1, kb1, ignore_net=ignore_net)
-                - predict_ms(p2, n - k1, kb2, ignore_net=ignore_net)
-            ),
-        ),
+        k_range,
+        key=lambda k1: (est_e2e(k1), abs(est_times(k1)[0] - est_times(k1)[1])),
     )
-    if (not gap_nudge) or (timestamps[best_k1] - timestamps[best_k1 - 1] >= 3.0):
+
+    if best_k1 in (0, n) or (not gap_nudge) or (timestamps[best_k1] - timestamps[best_k1 - 1] >= 3.0):
         return best_k1
 
     best_e2e = est_e2e(best_k1)
@@ -249,22 +277,12 @@ def load_local_questions(max_questions: int):
     return items
 
 
-def seed_kb_estimates(sample_video_path: str) -> dict:
-    sample_ts = uniform_timestamps(sample_video_path, 4)
-    est = {}
-    for q in (90, 45):
-        jpegs = extract_jpegs(sample_video_path, sample_ts, quality=q)
-        est[q] = max(5.0, sum(len(b) for b in jpegs) / 1024.0 / len(jpegs))
-    print(f"Seeded real Video-MME frame sizes -> Q=90: {est[90]:.1f} KB/f, Q=45: {est[45]:.1f} KB/f", flush=True)
-    return est
-
-
 def run_benchmark(
     modes: list,
     max_questions: int = 90,
     num_frames: int = 16,
     csv_path: str = DEFAULT_CSV,
-    bw_tag: str = "20mbps",
+    bw_tag: str = "edge_cloud_5mbps",
     slow_link_mbps: float = 40.0,
 ):
     items = load_local_questions(max_questions)
@@ -281,15 +299,19 @@ def run_benchmark(
     q2_adaptive = 45 if p2["bw_mbps"] < slow_link_mbps else 90
     print(f"Adaptive JPEG qualities (threshold {slow_link_mbps} Mbps) -> W1: Q={q1_adaptive}, W2: Q={q2_adaptive}", flush=True)
 
-    kb_ema = seed_kb_estimates(items[0]["video_path"])
-
     fieldnames = [
         "bw_tag", "mode", "duration", "videoID", "question_id", "gt", "pred", "correct", "agg_path",
         "sel_ms", "agg_ms", "w1_frames", "w2_frames", "w1_kb", "w2_kb",
         "w1_transfer_ms", "w1_compute_ms", "w2_transfer_ms", "w2_compute_ms",
         "end_to_end_ms", "straggler_gap_ms",
     ]
-    write_header = not os.path.exists(csv_path)
+    done = set()
+    write_header = not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0
+    if not write_header:
+        with open(csv_path, "r", newline="") as rf:
+            for row in csv.DictReader(rf):
+                done.add((row["bw_tag"], row["mode"], row["question_id"]))
+        print(f"Resuming: skipping {len(done)} already-completed rows in {csv_path}.", flush=True)
 
     with open(csv_path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -299,6 +321,8 @@ def run_benchmark(
         for mode in modes:
             print(f"\n=== [{bw_tag}] Running {len(items)} questions in mode='{mode}' ===", flush=True)
             for idx, item in enumerate(items, 1):
+                if (bw_tag, mode, item["question_id"]) in done:
+                    continue
                 t_sel = time.perf_counter()
                 if mode == "uniform_single_worker":
                     ts = uniform_timestamps(item["video_path"], num_frames)
@@ -308,46 +332,64 @@ def run_benchmark(
                     )
                 sel_ms = (time.perf_counter() - t_sel) * 1000.0
 
+                # Decode once, then encode at the exact JPEG qualities required by this mode
+                frames_bgr = decode_frames_bgr(item["video_path"], ts)
+                if mode in (
+                    "uniform_single_worker", "aks_single_worker", "aks_edge_only",
+                    "aks_naive_8_8", "aks_compute_only", "aks_adaptive_no_comp",
+                ):
+                    q1, q2 = 90, 90
+                else:
+                    q1, q2 = q1_adaptive, q2_adaptive
+
+                all_jpegs1 = encode_jpegs(frames_bgr, quality=q1)
+                all_jpegs2 = all_jpegs1 if q2 == q1 else encode_jpegs(frames_bgr, quality=q2)
+                kb_list1 = [len(b) / 1024.0 for b in all_jpegs1]
+                kb_list2 = [len(b) / 1024.0 for b in all_jpegs2]
+
+                n_actual = len(ts)
                 if mode in ("uniform_single_worker", "aks_single_worker"):
-                    jpegs = extract_jpegs(item["video_path"], ts, quality=90)
-                    r1 = send_vlm_batch(
-                        WORKER_1_URL, jpegs, ts, item["question"], item["options_text"],
+                    k1 = n_actual
+                elif mode == "aks_edge_only":
+                    k1 = 0
+                elif mode == "aks_naive_8_8":
+                    k1 = n_actual // 2
+                elif mode == "aks_linear_1pt":
+                    k1 = choose_split_exact(p1, p2, ts, kb_list1, kb_list2, ignore_net=False, gap_nudge=True, linear=True, allow_single=False)
+                elif mode == "aks_compute_only":
+                    k1 = choose_split_exact(p1, p2, ts, kb_list1, kb_list2, ignore_net=True, gap_nudge=False, linear=False, allow_single=True)
+                elif mode == "aks_adaptive_no_comp":
+                    k1 = choose_split_exact(p1, p2, ts, kb_list1, kb_list2, ignore_net=False, gap_nudge=True, linear=False, allow_single=True)
+                elif mode == "aks_adaptive_no_gap":
+                    k1 = choose_split_exact(p1, p2, ts, kb_list1, kb_list2, ignore_net=False, gap_nudge=False, linear=False, allow_single=True)
+                else:  # aks_adaptive_prob or aks_adaptive_hybrid
+                    k1 = choose_split_exact(p1, p2, ts, kb_list1, kb_list2, ignore_net=False, gap_nudge=True, linear=False, allow_single=True)
+
+                k1 = max(0, min(n_actual, k1))
+                k2 = n_actual - k1
+
+                if k1 == n_actual or k2 == n_actual:
+                    is_w1 = (k1 == n_actual)
+                    url = WORKER_1_URL if is_w1 else WORKER_2_URL
+                    jpegs = all_jpegs1 if is_w1 else all_jpegs2
+                    r = send_vlm_batch(
+                        url, jpegs, ts, item["question"], item["options_text"],
                         extract_evidence=False, skip_mcq=False,
                     )
                     t_agg = time.perf_counter()
-                    pred, _ = margin_and_best(r1["probs"])
+                    pred, _ = margin_and_best(r["probs"])
                     agg_ms = (time.perf_counter() - t_agg) * 1000.0
-                    agg_path = "single_worker"
-                    k1, k2 = len(ts), 0
-                    w1_kb, w2_kb = r1["kb_sent"], 0.0
-                    w1_t, w1_c = r1["transfer_ms"], r1["worker_compute_ms"]
-                    w2_t, w2_c = 0.0, 0.0
-                    e2e_ms = r1["total_ms"] + agg_ms
-                    gap_ms = r1["total_ms"]
+                    agg_path = "single_w1" if is_w1 else "single_w2"
+                    if mode not in ("uniform_single_worker", "aks_single_worker", "aks_edge_only"):
+                        agg_path += "_admit_abstain"
+                    w1_kb, w2_kb = (r["kb_sent"], 0.0) if is_w1 else (0.0, r["kb_sent"])
+                    w1_t, w1_c = (r["transfer_ms"], r["worker_compute_ms"]) if is_w1 else (0.0, 0.0)
+                    w2_t, w2_c = (0.0, 0.0) if is_w1 else (r["transfer_ms"], r["worker_compute_ms"])
+                    e2e_ms = r["total_ms"] + agg_ms
+                    gap_ms = r["total_ms"]
                 else:
-                    if mode == "aks_naive_8_8":
-                        k1, q1, q2 = num_frames // 2, 90, 90
-                    elif mode == "aks_compute_only":
-                        q1, q2 = 90, 90
-                        k1 = choose_split(p1, p2, ts, kb_ema[90], kb_ema[90], ignore_net=True, gap_nudge=False)
-                    elif mode == "aks_adaptive_no_comp":
-                        q1, q2 = 90, 90
-                        k1 = choose_split(p1, p2, ts, kb_ema[90], kb_ema[90], ignore_net=False, gap_nudge=True)
-                    elif mode == "aks_adaptive_no_gap":
-                        q1, q2 = q1_adaptive, q2_adaptive
-                        k1 = choose_split(p1, p2, ts, kb_ema[q1], kb_ema[q2], ignore_net=False, gap_nudge=False)
-                    else:  # aks_adaptive_prob or aks_adaptive_hybrid
-                        q1, q2 = q1_adaptive, q2_adaptive
-                        k1 = choose_split(p1, p2, ts, kb_ema[q1], kb_ema[q2], ignore_net=False, gap_nudge=True)
-
-                    k2 = num_frames - k1
                     ts1, ts2 = ts[:k1], ts[k1:]
-                    jpegs1 = extract_jpegs(item["video_path"], ts1, quality=q1)
-                    jpegs2 = extract_jpegs(item["video_path"], ts2, quality=q2)
-
-                    # Update EMA of actual Video-MME frame payload sizes
-                    kb_ema[q1] = 0.8 * kb_ema[q1] + 0.2 * (sum(len(b) for b in jpegs1) / 1024.0 / k1)
-                    kb_ema[q2] = 0.8 * kb_ema[q2] + 0.2 * (sum(len(b) for b in jpegs2) / 1024.0 / k2)
+                    jpegs1, jpegs2 = all_jpegs1[:k1], all_jpegs2[k1:]
 
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         fut1 = pool.submit(
@@ -455,7 +497,9 @@ if __name__ == "__main__":
         default=[
             "uniform_single_worker",
             "aks_single_worker",
+            "aks_edge_only",
             "aks_naive_8_8",
+            "aks_linear_1pt",
             "aks_compute_only",
             "aks_adaptive_no_comp",
             "aks_adaptive_no_gap",
@@ -466,7 +510,7 @@ if __name__ == "__main__":
     parser.add_argument("--max_questions", type=int, default=90)
     parser.add_argument("--num_frames", type=int, default=16)
     parser.add_argument("--output_csv", type=str, default=DEFAULT_CSV)
-    parser.add_argument("--bw_tag", type=str, default="20mbps")
+    parser.add_argument("--bw_tag", type=str, default="edge_cloud_5mbps")
     parser.add_argument("--slow_link_mbps", type=float, default=40.0)
     args = parser.parse_args()
     run_benchmark(
